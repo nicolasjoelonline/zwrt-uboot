@@ -1,0 +1,113 @@
+name: Build ZWRT U-Boot (ZTE G7615 / G7615AV5)
+
+on:
+  workflow_dispatch:
+    inputs:
+      boards:
+        description: "编译目标 BOARDS_FILTER（空格分隔；探针版加 _probe）"
+        required: true
+        default: "g7615 g7615av5"
+      uboot_ref:
+        description: "本仓库分支或 commit（默认 main）"
+        required: false
+        default: "main"
+  push:
+    branches: [main]
+    paths-ignore:
+      - "out/**"
+
+permissions:
+  contents: write
+
+env:
+  CROSS_COMPILE: aarch64-linux-gnu-
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 安装交叉编译与依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            device-tree-compiler libssl-dev bc bison flex make python3 file
+          aarch64-linux-gnu-gcc --version | head -1
+          dtc --version
+
+      - name: 检出本仓库（含机型档案与 DTS）
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.uboot_ref || 'main' }}
+          fetch-depth: 1
+
+      - name: 编译 U-Boot .uimg
+        env:
+          BOARDS_FILTER: ${{ github.event.inputs.boards || 'g7615 g7615av5' }}
+          JOBS: "4"
+        run: |
+          ./tools/zwrt_zte/build_all_zwrt_zte.sh "${GITHUB_WORKSPACE}/out"
+          echo "=== .uimg 产物 ==="
+          ls -lh "${GITHUB_WORKSPACE}/out"/*.uimg
+
+      - name: 打包零依赖静态单文件安装器
+        env:
+          STRIP: aarch64-linux-gnu-strip
+        run: |
+          mkdir -p "${GITHUB_WORKSPACE}/out/installers"
+          for img in "${GITHUB_WORKSPACE}"/out/*.uimg; do
+            base="$(basename "$img" .uimg)"
+            slug="$(printf '%s' "$base" | sed -E 's/-zx27913[23](-probe-ro)?-uboot2026.*$//')"
+            case "$base" in *probe-ro*) slug="${slug}_probe" ;; esac
+            echo "==> ${slug} <- $(basename "$img")"
+            ./tools/zwrt_zte/build_installer.sh \
+              --board "${slug}" \
+              --cc aarch64-linux-gnu-gcc \
+              "$img" "${GITHUB_WORKSPACE}/out/installers/zwrt-uboot-install-${slug}"
+          done
+          echo "=== 安装器 ==="
+          ls -lh "${GITHUB_WORKSPACE}/out/installers/"
+
+      - name: 生成校验清单
+        run: |
+          cd "${GITHUB_WORKSPACE}/out"
+          sha256sum *.uimg installers/* > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-uboot-g7615-g7615av5-r${{ github.run_number }}
+          if-no-files-found: error
+          path: |
+            out/*.uimg
+            out/*.sym
+            out/installers/*
+            out/SHA256SUMS
+            out/zwrt-bootctl-linux-arm64
+
+      - name: 发布 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: uboot-r${{ github.run_number }}
+          name: ZWRT U-Boot（G7615 / G7615AV5）
+          body: |
+            ## ZWRT U-Boot 链式引导程序（U-Boot 2026.10，上游 fxfall/zwrt-uboot）
+
+            编译目标：`${{ github.event.inputs.boards || 'g7615 g7615av5' }}`
+
+            | 机型 | 产物 | 状态 |
+            |---|---|---|
+            | ZTE G7615 V1（ZX279132） | `zwrt-uboot-install-g7615` | 同族推演适配，**待真机 TTL 内存首测** |
+            | ZTE G7615AV5（ZX279133） | `zwrt-uboot-install-g7615av5` | 上游已实机完整验证 |
+
+            ### 使用要点
+            1. 安装器为静态 ARM64 单文件，内嵌对应 `.uimg`，按 `/proc/device-tree/compatible` 校验防错刷。
+            2. 未实机验证的机型请先用 `_probe` 探针版或 TTL `tftpboot 0x89200000` 纯内存试跑（0 字节写 Flash）。
+            3. 原厂 Stage-1/2 不改动；支持 `--uninstall` / `--rollback` 还原，刷前保存 `/tmp/zwrt-boot-backup-*.bin`。
+          files: |
+            out/*.uimg
+            out/*.sym
+            out/installers/*
+            out/SHA256SUMS
+            out/zwrt-bootctl-linux-arm64

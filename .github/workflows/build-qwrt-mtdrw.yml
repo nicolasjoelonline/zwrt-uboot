@@ -29,6 +29,14 @@ jobs:
           git checkout "$C"
           grep -n 'LINUX_VERSION-7.3' include/kernel-7.3
 
+      - name: Restore toolchain cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            lede/staging_dir
+            lede/tmp
+          key: lede-zx279133-toolchain-v1
+
       - name: Feeds update
         run: |
           cd lede
@@ -58,14 +66,30 @@ jobs:
           echo '=== toolchain/install ==='
           make -j$(nproc) toolchain/install 2>&1 | tail -25
 
+      - name: Locate mtd-rw package
+        run: |
+          cd lede
+          echo '--- candidates under package/ ---'
+          find package -maxdepth 4 -type d -name 'mtd-rw' 2>/dev/null || true
+          PKGDIR=$(find package -maxdepth 4 -type d -name 'mtd-rw' 2>/dev/null | head -1)
+          if [ -z "$PKGDIR" ]; then
+            echo 'FATAL: mtd-rw package directory not found'
+            ls -l feeds/packages/kernel/ 2>/dev/null | head -20 || true
+            exit 1
+          fi
+          echo "PKGDIR=$PKGDIR"
+          echo "PKGDIR=$PKGDIR" >> $GITHUB_ENV
+          ls -l "$PKGDIR"
+
       - name: Build kmod-mtd-rw
         run: |
           cd lede
           set -o pipefail
+          echo "target=$PKGDIR/compile"
           echo '=== target/linux/prepare ==='
           make -j$(nproc) target/linux/prepare 2>&1 | tail -15
           echo '=== package compile ==='
-          make -j$(nproc) package/kernel/mtd-rw/compile V=s 2>&1 | tail -45
+          make -j$(nproc) "$PKGDIR/compile" V=s 2>&1 | tail -60
 
       - name: Collect and report ABI
         run: |
@@ -85,6 +109,8 @@ jobs:
           strings /tmp/mtd-rw.ko | grep -m1 vermagic || true
           echo '--- this_module section size (QWRT needs 1088) ---'
           readelf -S -W /tmp/mtd-rw.ko | grep -i 'this_module' || true
+          echo '--- kernel release of build ---'
+          cat build_dir/target-aarch64_cortex-a53_musl/linux-zte_zx279133/linux-*/include/config/kernel.release 2>/dev/null || true
 
       - uses: actions/upload-artifact@v4
         if: always()

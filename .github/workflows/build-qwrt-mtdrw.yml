@@ -55,7 +55,7 @@ jobs:
           make defconfig
           echo '--- selected ---'
           grep -E '^CONFIG_PACKAGE_kmod-mtd-rw|^CONFIG_TARGET_zte' .config | head -10
-          grep -q '^CONFIG_PACKAGE_kmod-mtd-rw=m' .config || { echo 'FATAL: kmod-mtd-rw not selected'; exit 1; }
+          grep -q '^CONFIG_PACKAGE_kmod-mtd-rw=m' .config || { echo '::error title=diag::kmod-mtd-rw not selected'; exit 1; }
 
       - name: Build tools and toolchain
         run: |
@@ -69,17 +69,22 @@ jobs:
       - name: Locate mtd-rw package
         run: |
           cd lede
-          echo '--- candidates under package/ ---'
-          find package -maxdepth 4 -type d -name 'mtd-rw' 2>/dev/null || true
-          PKGDIR=$(find package -maxdepth 4 -type d -name 'mtd-rw' 2>/dev/null | head -1)
+          PKGDIR=""
+          for d in package/feeds/packages/mtd-rw package/kernel/mtd-rw feeds/packages/kernel/mtd-rw; do
+            if [ -d "$d" ]; then PKGDIR="$d"; break; fi
+          done
           if [ -z "$PKGDIR" ]; then
-            echo 'FATAL: mtd-rw package directory not found'
-            ls -l feeds/packages/kernel/ 2>/dev/null | head -20 || true
+            PKGDIR=$(find -L package -maxdepth 4 -name 'mtd-rw' -type d 2>/dev/null | head -1)
+          fi
+          if [ -z "$PKGDIR" ]; then
+            echo "::error title=diag::mtd-rw dir not found - listing feeds"
+            ls -l package/feeds/ 2>/dev/null || true
+            ls -l feeds/packages/kernel/ 2>/dev/null | head -30 || true
             exit 1
           fi
-          echo "PKGDIR=$PKGDIR"
+          echo "::notice title=PKGDIR found::$PKGDIR"
           echo "PKGDIR=$PKGDIR" >> $GITHUB_ENV
-          ls -l "$PKGDIR"
+          ls -l "$PKGDIR" || true
 
       - name: Build kmod-mtd-rw
         run: |
@@ -97,7 +102,7 @@ jobs:
           cd lede
           KO=$(find build_dir -name 'mtd-rw.ko' | head -1)
           if [ -z "$KO" ]; then
-            echo 'FATAL: mtd-rw.ko not produced; listing built modules:'
+            echo '::error title=diag::mtd-rw.ko not produced'
             find build_dir -name '*.ko' | head -20 || true
             exit 1
           fi
@@ -109,8 +114,6 @@ jobs:
           strings /tmp/mtd-rw.ko | grep -m1 vermagic || true
           echo '--- this_module section size (QWRT needs 1088) ---'
           readelf -S -W /tmp/mtd-rw.ko | grep -i 'this_module' || true
-          echo '--- kernel release of build ---'
-          cat build_dir/target-aarch64_cortex-a53_musl/linux-zte_zx279133/linux-*/include/config/kernel.release 2>/dev/null || true
 
       - uses: actions/upload-artifact@v4
         if: always()

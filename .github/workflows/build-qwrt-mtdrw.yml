@@ -45,27 +45,50 @@ jobs:
           CONFIG_PACKAGE_kmod-mtd-rw=m
           EOF
           make defconfig
-          echo '--- chosen ---'
-          grep -E '^CONFIG_TARGET_zte|^CONFIG_TARGET_MULTI|^CONFIG_PACKAGE_kmod-mtd-rw' .config | head -20
+          echo '--- selected ---'
+          grep -E '^CONFIG_PACKAGE_kmod-mtd-rw|^CONFIG_TARGET_zte' .config | head -10
+          grep -q '^CONFIG_PACKAGE_kmod-mtd-rw=m' .config || { echo 'FATAL: kmod-mtd-rw not selected'; exit 1; }
+
+      - name: Build tools and toolchain
+        run: |
+          cd lede
+          set -o pipefail
+          echo '=== tools/install ==='
+          make -j$(nproc) tools/install 2>&1 | tail -25
+          echo '=== toolchain/install ==='
+          make -j$(nproc) toolchain/install 2>&1 | tail -25
 
       - name: Build kmod-mtd-rw
         run: |
           cd lede
-          make -j$(nproc) package/kernel/mtd-rw/compile V=s 2>&1 | tail -60
+          set -o pipefail
+          echo '=== target/linux/prepare ==='
+          make -j$(nproc) target/linux/prepare 2>&1 | tail -15
+          echo '=== package compile ==='
+          make -j$(nproc) package/kernel/mtd-rw/compile V=s 2>&1 | tail -45
 
       - name: Collect and report ABI
         run: |
+          set -eu
           cd lede
-          find build_dir -name 'mtd-rw.ko' 2>/dev/null
           KO=$(find build_dir -name 'mtd-rw.ko' | head -1)
+          if [ -z "$KO" ]; then
+            echo 'FATAL: mtd-rw.ko not produced; listing built modules:'
+            find build_dir -name '*.ko' | head -20 || true
+            exit 1
+          fi
+          echo "KO=$KO"
           cp "$KO" /tmp/mtd-rw.ko
           ls -l /tmp/mtd-rw.ko
+          sha256sum /tmp/mtd-rw.ko
           echo '--- vermagic ---'
-          strings /tmp/mtd-rw.ko | grep -m1 vermagic
-          echo '--- this_module section size (must be 1088) ---'
-          readelf -S -W /tmp/mtd-rw.ko | grep -A1 'this_module'
+          strings /tmp/mtd-rw.ko | grep -m1 vermagic || true
+          echo '--- this_module section size (QWRT needs 1088) ---'
+          readelf -S -W /tmp/mtd-rw.ko | grep -i 'this_module' || true
 
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: qwrt-mtd-rw-7.3.10
           path: /tmp/mtd-rw.ko
+          if-no-files-found: warn

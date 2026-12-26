@@ -1,0 +1,277 @@
+--- a/tools/zwrt_zte/zwrt_uboot_install.c
++++ b/tools/zwrt_zte/zwrt_uboot_install.c
+@@ -10,8 +10,11 @@
+  *       * 3m      (3 MiB: Slot A 0x1c0000, Slot B 0x220000, Env 0x280000 128K, Cfg 0x2a0000)
+  *       * 3m-4k   (3 MiB 4K/256K: Slot A 0x1c0000, Slot B 0x200000, Env 0x280000 256K, Cfg 0x2c0000)
+  *       * 2m-512k (2 MiB: Slot A 0x0e0000, Slot B 0x120000, Cfg 0x160000 128K, Env 0x180000 512K)
+  *       * 2m      (2 MiB: Slot A 0x100000, Slot B 0x140000, Env 0x180000 128K, Cfg 0x1a0000)
++ *       * 2m-slot-tail (2 MiB with plaintext ZXBOOT Stage-2 past 0x0e0000, e.g. CMDC
++ *                      HX5-9saLite: Single Slot A = Slot B = 0x140000, no cfg pool,
++ *                      Env 0x180000 512K unchanged, stock Stage-2 left intact)
+  *   - Auto-detects stock Stage-2 `go` command availability (`go 81000000 wps` vs
+  *     `bootm go wps`) and supports mathematically verified 22-byte Stage-2 `bootzpon`
+  *     dispatch hook (`run o;bootzpon` + `o=run ub_a; run ub_b` + `bootdelay=3`) on
+  *     Stage-1 `K*1024` partial-verify boards (e.g. ZX279132 G100 / G7615V2).
+@@ -134,8 +137,28 @@
+ 	.guard2 = 0x160000U,
+ 	.env_scan_min = 0x160000U,
+ 	.cfg_pool_off = 0x160000U,
+ 	.cfg_pool_size = 0x020000U,
++};
++
++/* Single-slot tail layout for 2 MiB boot partitions whose stock plaintext ZXBOOT
++ * Stage-2 runs from 0x020000 past the classic 512 KiB-env Slot A (0x0e0000), so
++ * Slot A/Slot B/Cfg would all land inside Stage-2 (CMDC HX5-9saLite: Stage-2 ends
++ * at 0x130000). The only block-aligned 256 KiB virgin window left is
++ * 0x140000..0x180000, which ends exactly at Env: Slot A carries the uImage and
++ * Slot B aliases Slot A (single-slot), and the G76P/ZWPT cfg pool is disabled.
++ * Stock Stage-1/Stage-2 stay byte-identical, so `zxboot` remains a valid fallback.
++ */
++static const struct layout_profile PROF_2M_SLOT_TAIL = {
++	.name = "2m-slot-tail",
++	.part_size = 0x200000U,
++	.slot_a = 0x140000U,
++	.guard1 = 0x180000U,
++	.slot_b = 0x140000U,
++	.guard2 = 0x180000U,
++	.env_scan_min = 0x160000U,
++	.cfg_pool_off = 0x180000U,
++	.cfg_pool_size = 0x00000000U,
+ };
+ 
+ struct env_kv {
+ 	char *key;
+@@ -1179,8 +1202,48 @@
+ 	}
+ 	if (strcmp(a->s2_magic, "raw2") == 0) {
+ 		a->s2_end = a->last_factory_used;
+ 		a->s2_len = (a->s2_end > a->s2_off) ? (a->s2_end - a->s2_off) : 0;
++	}
++
++	/* Single-slot tail fallback: some 2 MiB boards ship a plaintext ZXBOOT
++	 * Stage-2 that runs past the classic 512 KiB-env Slot A (0x0e0000). When
++	 * Stage-2 provably ends at/under 0x140000 and the block-aligned 256 KiB
++	 * window right below Env is still virgin, keep Stage-2 byte-identical and
++	 * install into that tail window instead (Slot A = Slot B = 0x140000).
++	 *
++	 * NOTE: a->last_factory_used above only scans back from the classic Slot A,
++	 * so it pins to 0x0e0000 exactly when Stage-2 overruns it. Re-scan from the
++	 * tail window start to learn the real Stage-2 end.
++	 */
++	if (a->prof == &PROF_2M_512K && a->env_off >=
++	    PROF_2M_SLOT_TAIL.slot_a + SLOT_SIZE) {
++		uint32_t s2_real_end = a->s2_off;
++
++		for (uint32_t pos = PROF_2M_SLOT_TAIL.slot_a; pos > a->s2_off; pos--) {
++			if (img[pos - 1] != 0xffU) {
++				s2_real_end = pos;
++				break;
++			}
++		}
++		if (s2_real_end > a->prof->slot_a &&
++		    s2_real_end <= PROF_2M_SLOT_TAIL.slot_a &&
++		    is_all_ff(img + PROF_2M_SLOT_TAIL.slot_a,
++			      a->env_off - PROF_2M_SLOT_TAIL.slot_a)) {
++			fprintf(stderr,
++				"NOTE: stock Stage-2 ends at 0x%06x (> 0x0e0000, classic Slot A); "
++				"using single-slot tail layout '2m-slot-tail' "
++				"(Slot A = Slot B = 0x140000, no cfg pool, Env kept).\n",
++				s2_real_end);
++			a->prof = &PROF_2M_SLOT_TAIL;
++			slot_a = a->prof->slot_a;
++			slot_b = a->prof->slot_b;
++			guard1 = a->prof->guard1;
++			guard2 = a->prof->guard2;
++			a->last_factory_used = s2_real_end;
++			a->s2_end = s2_real_end;
++			a->s2_len = a->s2_end - a->s2_off;
++		}
+ 	}
+ 
+ 	if (a->s2_end > slot_a || a->last_factory_used > slot_a) {
+ 		fprintf(stderr, "FAIL-CLOSED: Factory Stage-2 extends to 0x%06x (> Slot A 0x%06x)\n",
+@@ -2290,14 +2353,22 @@
+ 			goto fail;
+ 		}
+ 	}
+ 
+-	printf("\n[2/4] Programming in power-fail-safe order (%s)...\n",
+-	       (opt.action == ACT_UNINSTALL || opt.action == ACT_ROLLBACK)
+-		       ? (use_bz_hook ? "S2 Ptr -> S2 Str -> Env -> Slot B -> Slot A"
+-				      : "Env -> Slot B -> Slot A")
+-		       : (use_bz_hook ? "Slot B -> Slot A -> Env -> S2 Str -> S2 Ptr"
+-				      : "Slot B -> Slot A -> Env"));
++	const char *order_desc;
++	if (audit.prof->slot_a == audit.prof->slot_b)
++		order_desc = (opt.action == ACT_UNINSTALL || opt.action == ACT_ROLLBACK)
++			? (use_bz_hook ? "S2 Ptr -> S2 Str -> Env -> Single Slot (A=B)"
++				       : "Env -> Single Slot (A=B)")
++			: (use_bz_hook ? "Single Slot (A=B) -> Env -> S2 Str -> S2 Ptr"
++				       : "Single Slot (A=B) -> Env");
++	else
++		order_desc = (opt.action == ACT_UNINSTALL || opt.action == ACT_ROLLBACK)
++			? (use_bz_hook ? "S2 Ptr -> S2 Str -> Env -> Slot B -> Slot A"
++				       : "Env -> Slot B -> Slot A")
++			: (use_bz_hook ? "Slot B -> Slot A -> Env -> S2 Str -> S2 Ptr"
++				       : "Slot B -> Slot A -> Env");
++	printf("\n[2/4] Programming in power-fail-safe order (%s)...\n", order_desc);
+ 	set_flash_signal_shield(true);
+ 	int pr = 0;
+ 	if (opt.action == ACT_UNINSTALL || opt.action == ACT_ROLLBACK) {
+ 		/* Restore Stage-2 hook blocks & Env first so stock bootzpon/bootcmd is active
+@@ -2310,20 +2381,23 @@
+ 						    audit.bz.str_blk, eb, "S2-Str");
+ 		if (pr == 0)
+ 			pr = program_region_checked(wfd, &target, &fence, cur_img, want_img,
+ 						    audit.env_off, env_prog_len, "Env");
+-		if (pr == 0)
++		/* Single-slot layouts (Slot B aliases Slot A) clear the area once. */
++		if (pr == 0 && audit.prof->slot_b != audit.prof->slot_a)
+ 			pr = program_region_checked(wfd, &target, &fence, cur_img, want_img,
+ 						    audit.prof->slot_b, SLOT_SIZE, "Slot B");
+ 		if (pr == 0)
+ 			pr = program_region_checked(wfd, &target, &fence, cur_img, want_img,
+ 						    audit.prof->slot_a, SLOT_SIZE, "Slot A");
+ 	} else {
+ 		/* For install/upgrade: Slot B -> Slot A -> Env [-> S2 Str -> S2 Ptr]
+ 		 * so power loss before S2 hook leaves stock boot untouched, and once
+-		 * S2-Str flips, `run o;bootzpon` immediately boots Slot A/B. */
+-		pr = program_region_checked(wfd, &target, &fence, cur_img, want_img,
+-					    audit.prof->slot_b, SLOT_SIZE, "Slot B");
++		 * S2-Str flips, `run o;bootzpon` immediately boots Slot A/B.
++		 * Single-slot layouts (Slot B aliases Slot A) program the area once. */
++		if (audit.prof->slot_b != audit.prof->slot_a)
++			pr = program_region_checked(wfd, &target, &fence, cur_img, want_img,
++						    audit.prof->slot_b, SLOT_SIZE, "Slot B");
+ 		if (pr == 0)
+ 			pr = program_region_checked(wfd, &target, &fence, cur_img, want_img,
+ 						    audit.prof->slot_a, SLOT_SIZE, "Slot A");
+ 		if (pr == 0)
+--- a/board/zte/zx27913x/zx27913x_spifc_nand.c
++++ b/board/zte/zx27913x/zx27913x_spifc_nand.c
+@@ -219,8 +219,26 @@
+ static u32  g_2m_cfg_off     = (BOARD_STOCK_ENV_SIZE == 0x00080000U) ? 0x00160000U : 0x001a0000U;
+ static u32  g_2m_cfg_size    = (BOARD_STOCK_ENV_SIZE == 0x00080000U) ? 0x00020000U : 0x00060000U;
+ static u32  g_2m_env_size    = BOARD_STOCK_ENV_SIZE;
+ 
++/*
++ * Single-slot tail fallback.
++ *
++ * Some ZTE 2 MiB-MTD1 boards ship a plaintext ZXBOOT Stage-2 that starts at
++ * 0x020000 and runs past the classic 512 KiB-env Slot A (0x0e0000) — CMDC
++ * HX5-9saLite is one such board (Stage-2 spans 0x020000..0x130000). Writing
++ * Slot A/B/Cfg there would destroy the stock boot chain. The last block-aligned
++ * 256 KiB virgin window below Env is 0x140000..0x180000, which ends exactly at
++ * Env, so it can carry the whole uImage: Slot A gets it and Slot B aliases it.
++ * Stock Stage-1/Stage-2 and Env stay untouched, keeping `zxboot` as fallback.
++ */
++#define ZX_2M_TAIL_SLOT_OFF   0x00140000U
++#define ZX_2M_STOCK_ENV_OFF   0x00180000U
++#define ZX_UIMG_MAGIC         0x27051956U
++
++static bool g_2m_single_slot;
++static bool zx_2m_tail_slot_viable(u32 cand_off);
++
+ static void zx_ensure_2m_env_probed(void)
+ {
+ 	u8 pg[SPINAND_PAGE_SIZE];
+ 	u32 blk = 0x00180000U / SPINAND_BLK_SIZE;
+@@ -294,16 +312,29 @@
+ 		g_2m_cfg_size   = 0x00040000U;
+ 		g_2m_env_size   = 0x00040000U;
+ 		g_2m_layout_ok  = true;
+ 	}
++
++	/* Stock plaintext Stage-2 may occupy the classic Slot A/B/Cfg range; if the
++	 * block-aligned tail window below Env is still virgin, use it as a single
++	 * slot instead of clobbering Stage-2 (see ZX_2M_TAIL_SLOT_OFF above). */
++	if (g_2m_layout_ok && g_2m_slot_a_off < ZX_2M_TAIL_SLOT_OFF &&
++	    zx_2m_tail_slot_viable(g_2m_slot_a_off)) {
++		g_2m_slot_a_off  = ZX_2M_TAIL_SLOT_OFF;
++		g_2m_slot_b_off  = ZX_2M_TAIL_SLOT_OFF;
++		g_2m_cfg_off     = ZX_2M_STOCK_ENV_OFF;
++		g_2m_cfg_size    = 0U;
++		g_2m_single_slot = true;
++	}
+ }
+ 
+ u32 zx_mtd1_slot_a_off(void)     { zx_ensure_2m_env_probed(); return g_2m_slot_a_off; }
+ u32 zx_mtd1_slot_b_off(void)     { zx_ensure_2m_env_probed(); return g_2m_slot_b_off; }
+ u32 zx_mtd1_cfg_pool_off(void)   { zx_ensure_2m_env_probed(); return g_2m_cfg_off; }
+ u32 zx_mtd1_cfg_pool_size(void)  { zx_ensure_2m_env_probed(); return g_2m_cfg_size; }
+ u32 zx_mtd1_stock_env_size(void) { zx_ensure_2m_env_probed(); return g_2m_env_size; }
+ bool zx_mtd1_layout_verified(void) { zx_ensure_2m_env_probed(); return g_2m_layout_ok; }
++bool zx_mtd1_single_slot(void)   { zx_ensure_2m_env_probed(); return g_2m_single_slot; }
+ #endif
+ 
+ noinline bool zx_spifc_range_is_writable(u32 flash_off, u32 len)
+ {
+@@ -1063,8 +1094,42 @@
+ 	}
+ 	return true;
+ }
+ 
++#if BOARD_MTD1_SIZE == 0x00200000U
++/*
++ * Single-slot tail feasibility test (called from zx_ensure_2m_env_probed()).
++ * Returns true only when the classic Slot A window is occupied by foreign
++ * (stock Stage-2) data AND the block-aligned tail window right below Env
++ * (ZX_2M_TAIL_SLOT_OFF..ZX_2M_STOCK_ENV_OFF, exactly 256 KiB) is fully virgin.
++ * Anything unreadable/uncertain keeps the conservative classic layout.
++ */
++static bool zx_2m_tail_slot_viable(u32 cand_off)
++{
++	u8 pg[SPINAND_PAGE_SIZE] __attribute__((aligned(8)));
++	u32 off;
++	u8 ecc = 0;
++
++	if (zx_spifc_read_page_raw(cand_off / SPINAND_PAGE_SIZE, pg, 0,
++				   SPINAND_PAGE_SIZE, &ecc) || ecc == 2)
++		return false;
++	if (page_is_all_ff(pg))
++		return false;			/* classic slot already virgin */
++	if (be32_to_cpup((const __be32 *)pg) == ZX_UIMG_MAGIC)
++		return false;			/* already a zwrt-uboot slot */
++
++	for (off = ZX_2M_TAIL_SLOT_OFF; off < ZX_2M_STOCK_ENV_OFF;
++	     off += SPINAND_PAGE_SIZE) {
++		ecc = 0;
++		if (zx_spifc_read_page_raw(off / SPINAND_PAGE_SIZE, pg, 0,
++					   SPINAND_PAGE_SIZE, &ecc) || ecc == 2 ||
++		    !page_is_all_ff(pg))
++			return false;
++	}
++	return true;
++}
++#endif
++
+ int zx_nand_patch_bytes(u32 flash_off, const u8 *data, u32 len, u32 *blks_touched_out)
+ {
+ 	u32 fence_end = zx_spifc_fence_end();
+ 	u32 done = 0, touched = 0;
+@@ -3299,8 +3364,11 @@
+ 		u32 b, p_idx;
+ 
+ 		if (!(slot_mask & slot_bits[s]))
+ 			continue;
++		/* Single-slot layouts alias Slot B to Slot A: program the area once. */
++		if (s && slot_offs[1] == slot_offs[0])
++			continue;
+ 
+ 		g_slot_unlock_min_page = base_off / SPINAND_PAGE_SIZE;
+ 		g_slot_unlock_max_page = (base_off + UBOOT_SLOT_SIZE) / SPINAND_PAGE_SIZE;
+ 
+--- a/board/zte/zx27913x/zx27913x.h
++++ b/board/zte/zx27913x/zx27913x.h
+@@ -77,8 +77,11 @@
+ u32  zx_mtd1_cfg_pool_off(void);
+ u32  zx_mtd1_cfg_pool_size(void);
+ u32  zx_mtd1_stock_env_size(void);
+ bool zx_mtd1_layout_verified(void);
++/* True when the plaintext stock Stage-2 overruns the classic Slot A and the
++ * block-aligned tail window below Env carries a single Slot A = Slot B. */
++bool zx_mtd1_single_slot(void);
+ #define UBOOT_SLOT_A_OFF         zx_mtd1_slot_a_off()
+ #define UBOOT_SLOT_B_OFF         zx_mtd1_slot_b_off()
+ #define UBOOT_SLOT_SIZE          0x00040000U
+ #define UBOOT_STOCK_ENV_OFF      0x00180000U

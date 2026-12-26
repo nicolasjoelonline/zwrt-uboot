@@ -1,0 +1,119 @@
+name: hx5-single-slot
+
+# Build ZWRT U-Boot + single-file installer for CMDC HX5-9saLite (ZX279133, 2 MiB
+# boot partition) with the "2m-slot-tail" single-slot layout.
+#
+# This repo holds only the patch + this workflow: upstream fxfall/zwrt-uboot is
+# cloned at build time and the patch is applied with `git apply`, so the build
+# always uses pristine upstream sources (cb47a40) plus our 3-file change.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - hx5-single-slot
+    paths:
+      - 'zwrt-uboot-hx5-single-slot.patch'
+      - '.github/workflows/build-hx5-singletail.yml'
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM_REPO: https://github.com/fxfall/zwrt-uboot
+  UPSTREAM_REF: cb47a408433c28ebf6d476816985aef5ce58284f
+  PATCH_FILE: zwrt-uboot-hx5-single-slot.patch
+  CROSS_COMPILE: aarch64-linux-gnu-
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout (patch + workflow only)
+        uses: actions/checkout@v4
+        with:
+          path: self
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross \
+            libssl-dev libgnutls28-dev uuid-dev swig device-tree-compiler \
+            python3 python3-dev python3-setuptools python3-pyelftools
+
+      - name: Show toolchain
+        run: |
+          aarch64-linux-gnu-gcc --version | head -n1
+          python3 --version
+
+      - name: Clone pristine upstream ZWRT U-Boot
+        run: |
+          set -euxo pipefail
+          git clone --quiet "$UPSTREAM_REPO" src
+          cd src
+          git checkout --quiet "$UPSTREAM_REF"
+          git --no-pager log -1 --oneline
+
+      - name: Apply hx5 single-slot patch
+        run: |
+          set -euxo pipefail
+          cd src
+          PATCH="../self/$PATCH_FILE"
+          git apply --check -p1 "$PATCH"
+          git apply -p1 "$PATCH"
+          git --no-pager diff --stat
+          echo "--- key symbols must be present ---"
+          grep -n "PROF_2M_SLOT_TAIL" tools/zwrt_zte/zwrt_uboot_install.c | head -n 5
+          grep -n "zx_2m_tail_slot_viable\|g_2m_single_slot" board/zte/zx27913x/zx27913x_spifc_nand.c | head -n 8
+          grep -n "zx_mtd1_single_slot" board/zte/zx27913x/zx27913x.h
+
+      - name: Build U-Boot images (hx5_9salite + probe)
+        working-directory: src
+        env:
+          BOARDS_FILTER: hx5_9salite hx5_9salite_probe
+          JOBS: 4
+        run: bash tools/zwrt_zte/build_all_zwrt_zte.sh out
+
+      - name: Host regression tests (informational)
+        continue-on-error: true
+        working-directory: src
+        run: python3 tools/zwrt_zte/test_zwrt_uboot_host.py out/*.uimg
+
+      - name: Build static ARM64 installer (compat zte,133)
+        working-directory: src
+        env:
+          STRIP: aarch64-linux-gnu-strip
+        run: |
+          set -euxo pipefail
+          uimg="$(ls -1 out/hx5_9salite-zx279133-uboot*.uimg | head -n 1)"
+          echo "uimg = $uimg"
+          bash tools/zwrt_zte/build_installer.sh \
+            --board hx5_9salite \
+            --compat "zte,133" \
+            --cc aarch64-linux-gnu-gcc \
+            "$uimg" \
+            out/zwrt-uboot-install-hx5_9salite
+          file out/zwrt-uboot-install-hx5_9salite
+          (
+            cd out
+            shopt -s nullglob
+            files=(*.uimg zwrt-uboot-install-* zwrt-bootctl-linux-arm64)
+            sha256sum "${files[@]}" > SHA256SUMS.txt
+          )
+          cat out/SHA256SUMS.txt
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hx5-singletail-out
+          path: |
+            src/out/*.uimg
+            src/out/*.sym
+            src/out/zwrt-uboot-install-*
+            src/out/zwrt-bootctl-linux-arm64
+            src/out/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14

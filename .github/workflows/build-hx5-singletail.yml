@@ -14,6 +14,7 @@ on:
       - hx5-single-slot
     paths:
       - 'zwrt-uboot-hx5-single-slot.patch'
+      - 'sim/**'
       - '.github/workflows/build-hx5-singletail.yml'
 
 permissions:
@@ -76,6 +77,21 @@ jobs:
           BOARDS_FILTER: hx5_9salite hx5_9salite_probe
           JOBS: 4
         run: bash tools/zwrt_zte/build_all_zwrt_zte.sh out
+
+      - name: Offline install simulation (host installer, synthetic HX5 boot dump)
+        working-directory: src
+        run: |
+          set -euxo pipefail
+          python3 ../self/sim/sim_hx5_single_slot.py make "$RUNNER_TEMP/hx5_boot_fixture.bin"
+          uimg="$(ls -1 out/hx5_9salite-zx279133-uboot*.uimg | head -n 1)"
+          bash tools/zwrt_zte/build_installer.sh --host --board hx5_9salite \
+            --soc zx279133 --compat "zte,133" --cc gcc \
+            "$uimg" out/zwrt-uboot-install-hx5_9salite-host
+          ./out/zwrt-uboot-install-hx5_9salite-host \
+            --sim-file "$RUNNER_TEMP/hx5_boot_fixture.bin" \
+            --flash --sim-out "$RUNNER_TEMP/hx5_sim_out.bin" 2>&1 | tee "$RUNNER_TEMP/sim.log"
+          python3 ../self/sim/sim_hx5_single_slot.py check \
+            "$RUNNER_TEMP/hx5_boot_fixture.bin" "$RUNNER_TEMP/hx5_sim_out.bin" "$uimg"
 
       - name: Host regression tests (informational)
         continue-on-error: true
